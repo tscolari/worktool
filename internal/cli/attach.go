@@ -27,13 +27,17 @@ func RunAttach(name string, stdout, stderr io.Writer) error {
 		return sysErr("stat %s: %v", path, err)
 	}
 
+	global, err := globalHooks(cfg)
+	if err != nil {
+		return err
+	}
 	profile, env, err := attachProfile(cfg, name, path, stderr)
 	if err != nil {
 		return err
 	}
 	// pre-attach runs on every attach, whether the session survived a detach
 	// or is about to be recreated after an exit.
-	if err := runHook(profile, hooks.PreAttach, env, stdout, stderr); err != nil {
+	if err := runHooks(global, profile, hooks.PreAttach, env, stdout, stderr); err != nil {
 		return err
 	}
 

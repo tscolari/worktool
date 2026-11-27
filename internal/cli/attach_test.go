@@ -81,3 +81,48 @@ func TestAttachDetachedNoProfile(t *testing.T) {
 	require.NoError(t, RunAttach("T-1-x", &strings.Builder{}, &strings.Builder{}), "RunAttach on detached workspace")
 	require.Contains(t, strings.Join(tmuxLog(t, log), "\n"), "new-session -d -s T-1-x -c "+path, "want a new session")
 }
+
+func TestAttachGlobalBeforeProfile(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	logDir := hookLog(t)
+	writeGlobalHook(t, cfgDir, hooks.PreAttach, logLine("global", hooks.PreAttach)+`; echo "$WORK_PROFILE" > "$HOOK_LOG/profile"`)
+	writeHook(t, cfgDir, "jaunt", hooks.PreAttach, logLine("jaunt", hooks.PreAttach))
+	startWorkspace(t, clone, base, StartOptions{Profile: "jaunt"})
+	fakeTmux(t, true)
+
+	require.NoError(t, RunAttach("T-1-x", &strings.Builder{}, &strings.Builder{}))
+
+	require.Equal(t, []string{"global pre-attach", "jaunt pre-attach"}, orderLog(t, logDir))
+	require.Equal(t, "jaunt\n", readFile(t, filepath.Join(logDir, "profile")), "global WORK_PROFILE")
+}
+
+func TestAttachGlobalFailureAborts(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	logDir := hookLog(t)
+	writeGlobalHook(t, cfgDir, hooks.PreAttach, "exit 1")
+	writeHook(t, cfgDir, "jaunt", hooks.PreAttach, logLine("jaunt", hooks.PreAttach))
+	startWorkspace(t, clone, base, StartOptions{Profile: "jaunt"})
+	log := fakeTmux(t, true)
+
+	err := RunAttach("T-1-x", &strings.Builder{}, &strings.Builder{})
+
+	requireCode(t, err, 1)
+	require.Empty(t, orderLog(t, logDir), "profile pre-attach ran after the global one failed")
+	require.Empty(t, tmuxLog(t, log), "tmux touched after global pre-attach failed")
+}
+
+func TestAttachGlobalWithDetachedHead(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	logDir := hookLog(t)
+	writeGlobalHook(t, cfgDir, hooks.PreAttach, logLine("global", hooks.PreAttach))
+	path := startWorkspace(t, clone, base, StartOptions{})
+	git(t, path, "checkout", "-q", "--detach")
+	fakeTmux(t, false)
+
+	require.NoError(t, RunAttach("T-1-x", &strings.Builder{}, &strings.Builder{}))
+
+	require.Equal(t, []string{"global pre-attach"}, orderLog(t, logDir))
+}

@@ -125,8 +125,8 @@ name, so it stays correct even if things drift. Before deleting anything it chec
   this check.
 
 If the workspace has a [profile](#profiles), its `pre-end` hook runs after these checks
-and can refuse the teardown. `--force` doesn't skip it; the hook sees `WORK_FORCE=1` and
-decides for itself.
+and can refuse the teardown, and so can a [global](#global-hooks) `pre-end`. `--force`
+doesn't skip them; the hook sees `WORK_FORCE=1` and decides for itself.
 
 When the worktree directory is already gone and its branch can no longer be found, `end`
 can't tell whether the workspace had a profile. If you have any profiles, it refuses unless
@@ -212,8 +212,8 @@ The directory sits next to the config file, so `WORK_CONFIG` moves it too. Names
 error, not something quietly skipped.
 
 You opt in per workspace with `work start --profile <name>`. worktool records the name in
-the main repo's config as `branch.<branch>.workProfile`; workspaces without it run no hooks
-and behave exactly as before.
+the main repo's config as `branch.<branch>.workProfile`; workspaces without it run no
+profile hooks (only [global hooks](#global-hooks), if you have any).
 
 | hook | runs | contract |
 |---|---|---|
@@ -234,7 +234,7 @@ whose stdout is read), and these variables:
 
 | variable | value |
 |---|---|
-| `WORK_PROFILE` | the profile name |
+| `WORK_PROFILE` | the profile name; for a [global hook](#global-hooks), the workspace's profile or empty |
 | `WORK_NAME` | workspace name, e.g. `TKT-1234-creating-api-mocks` |
 | `WORK_BRANCH` | the full branch name |
 | `WORK_PATH` | the worktree path |
@@ -245,6 +245,50 @@ whose stdout is read), and these variables:
 
 A hook runs inside the worktree, or in the main repository once the worktree is gone
 (`post-end`, and `end`'s recovery path).
+
+### Global hooks
+
+Hooks in `~/.config/work/hooks/` run for every workspace, whether it has a profile or
+not. It's the same kind of directory as a profile, next to `profiles/`, so `WORK_CONFIG`
+moves it too. Every hook is optional and a file that isn't executable is an error:
+
+```
+~/.config/work/hooks/
+  post-start
+  pre-attach
+  pre-end
+  post-end
+```
+
+`session-command` and `list` are profile-only: two hooks can't both pick the session's
+command or own the list column. A `session-command` or `list` file in `hooks/` is an
+error, so a misplaced hook isn't quietly ignored.
+
+Global hooks wrap the profile's. On the way in (`post-start`, `pre-attach`) the global
+hook runs first; on the way out (`pre-end`, `post-end`) it runs last, so a global
+`pre-end` sees what the profile's `pre-end` left and runs before any `post-end` tears
+things down. Each hook keeps its event's contract on its own:
+
+- `post-start`: a failure rolls the workspace back, and the profile's `post-start`
+  doesn't run after a failed global one;
+- `pre-attach`: a failure aborts `attach`;
+- `pre-end`: a failure aborts `end`, even with `--force`, and it runs under `--dry-run`;
+- `post-end`: a failure is a warning, and the other `post-end` still runs.
+
+They get the same variables. `WORK_PROFILE` is the workspace's profile, or empty when it
+has none. When `end` can't find the branch because the worktree is already gone, they
+still run, with `WORK_BRANCH` empty.
+
+For example, a global `pre-end` that archives the workspace's notes before anything is
+deleted. If the copy fails, the non-zero exit keeps the workspace:
+
+```sh
+#!/bin/sh
+# ~/.config/work/hooks/pre-end
+[ -n "$WORK_DRY_RUN" ] && exit 0
+[ -d "$WORK_PATH/.notes" ] || exit 0
+mkdir -p "$HOME/archive/$WORK_NAME" && cp -R "$WORK_PATH/.notes" "$HOME/archive/$WORK_NAME/"
+```
 
 ---
 

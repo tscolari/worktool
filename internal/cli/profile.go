@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -46,6 +47,46 @@ func workspaceProfile(cfg *config.Config, dir, branch string) (*hooks.Profile, e
 		return nil, sysErr("%v", err)
 	}
 	return &p, nil
+}
+
+// globalHooks resolves the global hook set under <config dir>/hooks, or nil
+// when there is none. A misplaced profile-only hook or a hooks path that
+// isn't a directory is the user's to fix; failing to read it is not.
+func globalHooks(cfg *config.Config) (*hooks.Profile, error) {
+	g, err := hooks.Global(cfg.Dir)
+	if err != nil {
+		var pe *fs.PathError
+		if errors.As(err, &pe) {
+			return nil, sysErr("%v", err)
+		}
+		return nil, userErr("%v", err)
+	}
+	return g, nil
+}
+
+// runHooks runs ev for the global hook set and the workspace's profile,
+// either of which may be nil. Global hooks wrap the profile's: they run
+// first on the way in (post-start, pre-attach) and last on the way out
+// (pre-end, post-end). post-end runs both and returns their joined errors;
+// every other event stops at the first failure.
+func runHooks(global, profile *hooks.Profile, ev hooks.Event, env hooks.Env, stdout, stderr io.Writer) error {
+	if profile != nil {
+		env.Profile = profile.Name
+	}
+	order := []*hooks.Profile{global, profile}
+	if ev == hooks.PreEnd || ev == hooks.PostEnd {
+		order = []*hooks.Profile{profile, global}
+	}
+	var errs []error
+	for _, p := range order {
+		if err := runHook(p, ev, env, stdout, stderr); err != nil {
+			if ev != hooks.PostEnd {
+				return err
+			}
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // runHook runs ev for p with the terminal's stdin. A nil profile is a no-op.

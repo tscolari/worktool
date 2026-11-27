@@ -126,3 +126,63 @@ func TestStartSessionCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestStartRunsGlobalWithoutProfile(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	logDir := hookLog(t)
+	writeGlobalHook(t, cfgDir, hooks.PostStart, logLine("global", hooks.PostStart)+`; echo "[$WORK_PROFILE]" > "$HOOK_LOG/profile"`)
+
+	startWorkspace(t, clone, base, StartOptions{})
+
+	require.Equal(t, []string{"global post-start"}, orderLog(t, logDir))
+	require.Equal(t, "[]\n", readFile(t, filepath.Join(logDir, "profile")), "WORK_PROFILE without a profile")
+	got, _ := gitx.BranchConfig(clone, testBranch, profileKey)
+	require.Empty(t, got, "workProfile recorded without a profile")
+}
+
+func TestStartGlobalBeforeProfile(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	logDir := hookLog(t)
+	writeGlobalHook(t, cfgDir, hooks.PostStart, logLine("global", hooks.PostStart)+`; echo "$WORK_PROFILE $WORK_BASE_REF" > "$HOOK_LOG/env"`)
+	writeHook(t, cfgDir, "jaunt", hooks.PostStart, logLine("jaunt", hooks.PostStart))
+
+	startWorkspace(t, clone, base, StartOptions{Profile: "jaunt", From: "origin/branch/v18"})
+
+	require.Equal(t, []string{"global post-start", "jaunt post-start"}, orderLog(t, logDir))
+	require.Equal(t, "jaunt refs/remotes/origin/branch/v18\n", readFile(t, filepath.Join(logDir, "env")), "global post-start env")
+}
+
+func TestStartGlobalFailureSkipsProfileAndRollsBack(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	logDir := hookLog(t)
+	writeGlobalHook(t, cfgDir, hooks.PostStart, "exit 1")
+	writeHook(t, cfgDir, "jaunt", hooks.PostStart, logLine("jaunt", hooks.PostStart))
+	noTmux(t)
+	t.Chdir(clone)
+
+	err := RunWork([]string{"T-1/x"}, StartOptions{Profile: "jaunt"}, &strings.Builder{}, &strings.Builder{})
+
+	msg := requireCode(t, err, 1)
+	require.Contains(t, msg, "global post-start hook failed")
+	require.Empty(t, orderLog(t, logDir), "profile post-start ran after the global one failed")
+	ok, _ := gitx.BranchExists(clone, testBranch)
+	require.False(t, ok, "branch left behind after global post-start failure")
+	require.NoDirExists(t, filepath.Join(base, "T-1-x"), "worktree left behind after global post-start failure")
+}
+
+func TestGlobalProfileOnlyFileFailsCommand(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	writeGlobalHook(t, cfgDir, hooks.List, "exit 0")
+	noTmux(t)
+	t.Chdir(clone)
+
+	err := RunWork([]string{"T-1/x"}, StartOptions{}, &strings.Builder{}, &strings.Builder{})
+
+	msg := requireCode(t, err, 1)
+	require.Contains(t, msg, filepath.Join(cfgDir, "hooks", "list")+": list is profile-only")
+	require.NoDirExists(t, filepath.Join(base, "T-1-x"), "worktree created despite a misplaced global hook")
+}

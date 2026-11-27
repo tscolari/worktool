@@ -82,6 +82,26 @@ func writeHook(t *testing.T, cfgDir, profile string, ev hooks.Event, body string
 	require.NoError(t, os.WriteFile(filepath.Join(dir, string(ev)), []byte("#!/bin/sh\n"+body+"\n"), 0o755))
 }
 
+// writeGlobalHook installs an executable sh hook for ev in the global hook
+// set, <config dir>/hooks.
+func writeGlobalHook(t *testing.T, cfgDir string, ev hooks.Event, body string) {
+	t.Helper()
+	dir := filepath.Join(cfgDir, "hooks")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, string(ev)), []byte("#!/bin/sh\n"+body+"\n"), 0o755))
+}
+
+// logLine is a hook body that appends "<scope> <event>" to $HOOK_LOG/order.
+func logLine(scope string, ev hooks.Event) string {
+	return fmt.Sprintf(`echo %q >> "$HOOK_LOG/order"`, scope+" "+string(ev))
+}
+
+// orderLog returns the lines logLine hooks wrote, or nil when none ran.
+func orderLog(t *testing.T, logDir string) []string {
+	t.Helper()
+	return tmuxLog(t, filepath.Join(logDir, "order"))
+}
+
 // hookLog creates a directory hooks can write into, exported as $HOOK_LOG.
 func hookLog(t *testing.T) string {
 	t.Helper()

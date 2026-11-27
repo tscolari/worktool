@@ -142,3 +142,109 @@ func TestEndRecoveryNoProfilesUnchanged(t *testing.T) {
 
 	require.NoError(t, RunWorkend(false, false, &strings.Builder{}, &strings.Builder{}))
 }
+
+func TestEndProfileBeforeGlobal(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	logDir := hookLog(t)
+	for _, ev := range []hooks.Event{hooks.PreEnd, hooks.PostEnd} {
+		writeHook(t, cfgDir, "jaunt", ev, logLine("jaunt", ev))
+		writeGlobalHook(t, cfgDir, ev, logLine("global", ev))
+	}
+	path := startWorkspace(t, clone, base, StartOptions{Profile: "jaunt"})
+	t.Chdir(path)
+
+	require.NoError(t, RunWorkend(false, false, &strings.Builder{}, &strings.Builder{}))
+
+	require.Equal(t, []string{"jaunt pre-end", "global pre-end", "jaunt post-end", "global post-end"}, orderLog(t, logDir))
+	ok, _ := gitx.BranchExists(clone, testBranch)
+	require.False(t, ok, "branch not deleted")
+}
+
+func TestEndGlobalPreEndFailureAborts(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		t.Run(map[bool]string{false: "without --force", true: "with --force"}[force], func(t *testing.T) {
+			clone := newClone(t)
+			cfgDir, base := setupConfig(t)
+			logDir := hookLog(t)
+			writeGlobalHook(t, cfgDir, hooks.PreEnd, "exit 1")
+			writeGlobalHook(t, cfgDir, hooks.PostEnd, logLine("global", hooks.PostEnd))
+			path := startWorkspace(t, clone, base, StartOptions{})
+			t.Chdir(path)
+
+			err := RunWorkend(force, false, &strings.Builder{}, &strings.Builder{})
+
+			msg := requireCode(t, err, 1)
+			require.Contains(t, msg, "global pre-end hook failed")
+			require.DirExists(t, path, "worktree removed although the global pre-end refused")
+			ok, _ := gitx.BranchExists(clone, testBranch)
+			require.True(t, ok, "branch deleted although the global pre-end refused")
+			require.Empty(t, orderLog(t, logDir), "post-end ran although the global pre-end refused")
+		})
+	}
+}
+
+func TestEndGlobalPostEndFailureIsWarningAndProfileStillRuns(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	logDir := hookLog(t)
+	writeHook(t, cfgDir, "jaunt", hooks.PostEnd, logLine("jaunt", hooks.PostEnd)+"; exit 1")
+	writeGlobalHook(t, cfgDir, hooks.PostEnd, logLine("global", hooks.PostEnd)+"; exit 1")
+	path := startWorkspace(t, clone, base, StartOptions{Profile: "jaunt"})
+	t.Chdir(path)
+
+	var stderr strings.Builder
+	require.NoError(t, RunWorkend(false, false, &strings.Builder{}, &stderr), "post-end failures must not fail end")
+
+	require.Equal(t, []string{"jaunt post-end", "global post-end"}, orderLog(t, logDir))
+	require.Contains(t, stderr.String(), "warning:")
+	require.Contains(t, stderr.String(), "post-end hook (profile jaunt) failed")
+	require.Contains(t, stderr.String(), "global post-end hook failed")
+}
+
+func TestEndDryRunRunsGlobalPreEnd(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	logDir := hookLog(t)
+	writeGlobalHook(t, cfgDir, hooks.PreEnd, `echo "$WORK_DRY_RUN" > "$HOOK_LOG/pre-end"`)
+	writeGlobalHook(t, cfgDir, hooks.PostEnd, logLine("global", hooks.PostEnd))
+	path := startWorkspace(t, clone, base, StartOptions{})
+	t.Chdir(path)
+
+	var stdout strings.Builder
+	require.NoError(t, RunWorkend(false, true, &stdout, &strings.Builder{}))
+
+	require.Equal(t, "1\n", readFile(t, filepath.Join(logDir, "pre-end")), "global pre-end WORK_DRY_RUN")
+	require.DirExists(t, path, "dry run removed the worktree")
+	require.Empty(t, orderLog(t, logDir), "post-end ran during a dry run")
+	require.Contains(t, stdout.String(), "would run post-end hook (global)")
+	require.NotContains(t, stdout.String(), "(profile", "no profile post-end to announce")
+}
+
+func TestEndUnknownBranchRunsGlobal(t *testing.T) {
+	path := orphanWorkspace(t)
+	cfgDir := filepath.Dir(os.Getenv("WORK_CONFIG"))
+	logDir := hookLog(t)
+	for _, ev := range []hooks.Event{hooks.PreEnd, hooks.PostEnd} {
+		writeGlobalHook(t, cfgDir, ev, logLine("global", ev)+`; echo "[$WORK_BRANCH]" >> "$HOOK_LOG/branch"`)
+	}
+
+	require.NoError(t, RunWorkend(true, false, &strings.Builder{}, &strings.Builder{}), "--force on the recovery path")
+
+	require.Equal(t, []string{"global pre-end", "global post-end"}, orderLog(t, logDir))
+	require.Equal(t, "[]\n[]\n", readFile(t, filepath.Join(logDir, "branch")), "WORK_BRANCH on the recovery path")
+	require.NoDirExists(t, path)
+}
+
+// Global hooks alone don't trigger the unknown-branch refusal: that guards
+// profile hooks, and the global ones run either way.
+func TestEndUnknownBranchGlobalOnlyNeedsNoForce(t *testing.T) {
+	orphanWorkspace(t)
+	cfgDir := filepath.Dir(os.Getenv("WORK_CONFIG"))
+	logDir := hookLog(t)
+	writeGlobalHook(t, cfgDir, hooks.PreEnd, logLine("global", hooks.PreEnd))
+
+	require.NoError(t, RunWorkend(false, false, &strings.Builder{}, &strings.Builder{}))
+
+	require.Equal(t, []string{"global pre-end"}, orderLog(t, logDir))
+}

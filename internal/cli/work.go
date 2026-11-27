@@ -60,6 +60,10 @@ func RunWork(args []string, opts StartOptions, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
+	global, err := globalHooks(cfg)
+	if err != nil {
+		return err
+	}
 
 	from := opts.From
 	if from == "" {
@@ -103,11 +107,11 @@ func RunWork(args []string, opts StartOptions, stdout, stderr io.Writer) error {
 		if err := gitx.SetBranchConfig(repoDir, names.Branch, profileKey, profile.Name); err != nil {
 			return rollbackStart(repoDir, names, sysErr("record profile: %v", err))
 		}
-		startEnv := env
-		startEnv.Extra = map[string]string{"WORK_BASE_REF": baseRef, "WORK_BASE_COMMIT": baseCommit}
-		if err := runHook(profile, hooks.PostStart, startEnv, stdout, stderr); err != nil {
-			return rollbackStart(repoDir, names, err)
-		}
+	}
+	startEnv := env
+	startEnv.Extra = map[string]string{"WORK_BASE_REF": baseRef, "WORK_BASE_COMMIT": baseCommit}
+	if err := runHooks(global, profile, hooks.PostStart, startEnv, stdout, stderr); err != nil {
+		return rollbackStart(repoDir, names, err)
 	}
 
 	if !tmuxx.Installed() {
