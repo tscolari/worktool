@@ -1,6 +1,7 @@
 // Package hooks runs a profile's hook executables. A profile is a directory
 // of executable files named after the events worktool fires; worktool knows
-// nothing about what a hook does.
+// nothing about what a hook does. The global hook set (<config dir>/hooks)
+// is a profile-like directory whose hooks run for every workspace.
 package hooks
 
 import (
@@ -40,10 +41,13 @@ var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 // ValidName reports whether name is an acceptable profile name.
 func ValidName(name string) bool { return nameRE.MatchString(name) }
 
-// Profile is a resolved profile directory.
+// Profile is a resolved profile directory, or the global hook set.
 type Profile struct {
 	Name string
 	Dir  string
+	// global marks the global hook set: WORK_PROFILE comes from Env.Profile
+	// and failures name no profile.
+	global bool
 }
 
 // Open resolves profile name under configDir/profiles. It fails with
@@ -66,14 +70,42 @@ func Open(configDir, name string) (Profile, error) {
 	return Profile{Name: name, Dir: dir}, nil
 }
 
+// Global resolves the global hook set at configDir/hooks. It returns nil, nil
+// when the directory doesn't exist. A session-command or list hook there is
+// an error: those events are profile-only.
+func Global(configDir string) (*Profile, error) {
+	dir := filepath.Join(configDir, "hooks")
+	info, err := os.Stat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat global hooks: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("global hooks: %s is not a directory", dir)
+	}
+	for _, ev := range []Event{SessionCommand, List} {
+		path := filepath.Join(dir, string(ev))
+		if _, err := os.Lstat(path); err == nil {
+			return nil, fmt.Errorf("%s: %s is profile-only", path, ev)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat hook %s: %w", path, err)
+		}
+	}
+	return &Profile{Dir: dir, global: true}, nil
+}
+
 // Env is what a hook learns about the workspace. Empty fields are not
-// exported. Extra carries event-specific variables.
+// exported. Extra carries event-specific variables. Profile is the
+// workspace's profile name, used as WORK_PROFILE by global hooks.
 type Env struct {
-	Name   string
-	Branch string
-	Path   string
-	Repo   string
-	Extra  map[string]string
+	Name    string
+	Branch  string
+	Path    string
+	Repo    string
+	Profile string
+	Extra   map[string]string
 }
 
 // Vars returns the WORK_* variables for env, in KEY=value form.
@@ -112,14 +144,19 @@ func (e Env) dir() string {
 	return e.Repo
 }
 
-// ExitError is a hook that ran and failed.
+// ExitError is a hook that ran and failed. Global marks a global hook, which
+// has no Profile.
 type ExitError struct {
 	Event   Event
 	Profile string
+	Global  bool
 	Err     error
 }
 
 func (e *ExitError) Error() string {
+	if e.Global {
+		return fmt.Sprintf("global %s hook failed: %v", e.Event, e.Err)
+	}
 	return fmt.Sprintf("%s hook (profile %s) failed: %v", e.Event, e.Profile, e.Err)
 }
 
@@ -138,7 +175,11 @@ func (p Profile) Run(ev Event, env Env, stdin io.Reader, stdout, stderr io.Write
 		return err
 	}
 	cmd := exec.Command(path)
-	cmd.Env = append(os.Environ(), env.Vars(p.Name)...)
+	profile := p.Name
+	if p.global {
+		profile = env.Profile
+	}
+	cmd.Env = append(os.Environ(), env.Vars(profile)...)
 	cmd.Dir = env.dir()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 
@@ -147,7 +188,7 @@ func (p Profile) Run(ev Event, env Env, stdin io.Reader, stdout, stderr io.Write
 	defer signal.Stop(held)
 
 	if err := cmd.Run(); err != nil {
-		return &ExitError{Event: ev, Profile: p.Name, Err: err}
+		return &ExitError{Event: ev, Profile: p.Name, Global: p.global, Err: err}
 	}
 	return nil
 }

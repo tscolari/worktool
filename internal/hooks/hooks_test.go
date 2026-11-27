@@ -149,3 +149,79 @@ func TestFirstLine(t *testing.T) {
 		assert.Equal(t, tt.want, FirstLine(tt.in), "FirstLine(%q)", tt.in)
 	}
 }
+
+func setupGlobal(t *testing.T) (cfgDir, dir string) {
+	t.Helper()
+	cfgDir = t.TempDir()
+	dir = filepath.Join(cfgDir, "hooks")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	return cfgDir, dir
+}
+
+func TestGlobalAbsent(t *testing.T) {
+	g, err := Global(t.TempDir())
+	require.NoError(t, err)
+	require.Nil(t, g)
+}
+
+func TestGlobalNotADirectory(t *testing.T) {
+	cfgDir := t.TempDir()
+	path := filepath.Join(cfgDir, "hooks")
+	require.NoError(t, os.WriteFile(path, nil, 0o644))
+
+	_, err := Global(cfgDir)
+	require.ErrorContains(t, err, path)
+}
+
+func TestGlobalRejectsProfileOnlyEvents(t *testing.T) {
+	for _, ev := range []Event{SessionCommand, List} {
+		t.Run(string(ev), func(t *testing.T) {
+			cfgDir, dir := setupGlobal(t)
+			path := filepath.Join(dir, string(ev))
+			require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\n"), 0o755))
+
+			_, err := Global(cfgDir)
+			require.ErrorContains(t, err, path+": "+string(ev)+" is profile-only")
+		})
+	}
+}
+
+func TestGlobalRunsWithWorkspaceProfile(t *testing.T) {
+	cfgDir, dir := setupGlobal(t)
+	g, err := Global(cfgDir)
+	require.NoError(t, err)
+	require.NotNil(t, g)
+	require.Equal(t, dir, g.Dir)
+	writeHook(t, *g, PostStart, `printf '%s\n' "$WORK_PROFILE"`, 0o755)
+
+	out, err := g.Output(PostStart, Env{Profile: "jaunt"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "jaunt\n", out)
+
+	out, err = g.Output(PostStart, Env{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "\n", out)
+}
+
+func TestGlobalNotExecutable(t *testing.T) {
+	cfgDir, _ := setupGlobal(t)
+	g, err := Global(cfgDir)
+	require.NoError(t, err)
+	path := writeHook(t, *g, PreEnd, "exit 0", 0o644)
+
+	err = g.Run(PreEnd, Env{}, nil, nil, nil)
+	require.ErrorContains(t, err, path, "error should name the hook path")
+}
+
+func TestGlobalNonZero(t *testing.T) {
+	cfgDir, _ := setupGlobal(t)
+	g, err := Global(cfgDir)
+	require.NoError(t, err)
+	writeHook(t, *g, PreEnd, "exit 3", 0o755)
+
+	err = g.Run(PreEnd, Env{Profile: "jaunt"}, nil, nil, nil)
+	var exitErr *ExitError
+	require.ErrorAs(t, err, &exitErr)
+	require.ErrorContains(t, err, "global pre-end hook failed: ")
+	require.NotContains(t, err.Error(), "profile")
+}
