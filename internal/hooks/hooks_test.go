@@ -225,3 +225,41 @@ func TestGlobalNonZero(t *testing.T) {
 	require.ErrorContains(t, err, "global pre-end hook failed: ")
 	require.NotContains(t, err.Error(), "profile")
 }
+
+func TestHas(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(t *testing.T, p Profile)
+		want    bool
+		wantErr bool
+	}{
+		{name: "missing", setup: func(*testing.T, Profile) {}},
+		{name: "dangling symlink", setup: func(t *testing.T, p Profile) {
+			require.NoError(t, os.Symlink(filepath.Join(p.Dir, "nowhere"), filepath.Join(p.Dir, string(PostEnd))))
+		}},
+		{name: "executable", setup: func(t *testing.T, p Profile) {
+			writeHook(t, p, PostEnd, "exit 0", 0o755)
+		}, want: true},
+		{name: "not executable", setup: func(t *testing.T, p Profile) {
+			writeHook(t, p, PostEnd, "exit 0", 0o644)
+		}, wantErr: true},
+		{name: "directory", setup: func(t *testing.T, p Profile) {
+			require.NoError(t, os.Mkdir(filepath.Join(p.Dir, string(PostEnd)), 0o755))
+		}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, p := setupProfile(t, "remote")
+			tt.setup(t, p)
+
+			got, err := p.Has(PostEnd)
+
+			if tt.wantErr {
+				require.ErrorContains(t, err, filepath.Join(p.Dir, string(PostEnd)))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}

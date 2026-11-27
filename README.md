@@ -276,8 +276,15 @@ things down. Each hook keeps its event's contract on its own:
 - `post-end`: a failure is a warning, and the other `post-end` still runs.
 
 They get the same variables. `WORK_PROFILE` is the workspace's profile, or empty when it
-has none. When `end` can't find the branch because the worktree is already gone, they
-still run, with `WORK_BRANCH` empty.
+has none or when `end` can't tell (the branch is unknown and you passed `--force`). When
+`end` can't find the branch because the worktree is already gone, they still run, with
+`WORK_BRANCH` empty. If profiles exist, that unknown-branch `end` still refuses without
+`--force`, since a profile's hooks can't run.
+
+So a global `pre-end` must tolerate a missing `WORK_PATH` and an empty `WORK_BRANCH`: it
+runs on that recovery path too, and a failure there blocks `end` even with `--force`.
+Make `pre-end` hooks idempotent as well. When a later `pre-end` fails, `end` stops, and a
+retry runs the earlier ones again.
 
 For example, a global `pre-end` that archives the workspace's notes before anything is
 deleted. If the copy fails, the non-zero exit keeps the workspace:

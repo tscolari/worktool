@@ -123,13 +123,13 @@ func RunWorkend(force, dryRun bool, stdout, stderr io.Writer) error {
 		if branch != "" {
 			fmt.Fprintf(stdout, "would delete branch:     %s\n", branch)
 		}
+		// Announce post-end by the rule the real run uses; a hook it would
+		// fail on is a warning, as it would be then.
 		if profile != nil {
-			fmt.Fprintf(stdout, "would run post-end hook (profile %s)\n", profile.Name)
+			announcePostEnd(*profile, "profile "+profile.Name, stdout, stderr)
 		}
 		if global != nil {
-			if _, err := os.Lstat(filepath.Join(global.Dir, string(hooks.PostEnd))); err == nil {
-				fmt.Fprintln(stdout, "would run post-end hook (global)")
-			}
+			announcePostEnd(*global, "global", stdout, stderr)
 		}
 		return nil
 	}
@@ -187,6 +187,19 @@ func flag(b bool) string {
 		return "1"
 	}
 	return ""
+}
+
+// announcePostEnd prints the dry run's "would run" line for p's post-end
+// hook when the real run would run it, and a warning when it would fail.
+func announcePostEnd(p hooks.Profile, label string, stdout, stderr io.Writer) {
+	ok, err := p.Has(hooks.PostEnd)
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: %v\n", err)
+		return
+	}
+	if ok {
+		fmt.Fprintf(stdout, "would run post-end hook (%s)\n", label)
+	}
 }
 
 // resolveWorkingDir returns the current working directory. When os.Getwd

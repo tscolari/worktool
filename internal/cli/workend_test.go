@@ -248,3 +248,110 @@ func TestEndUnknownBranchGlobalOnlyNeedsNoForce(t *testing.T) {
 
 	require.Equal(t, []string{"global pre-end"}, orderLog(t, logDir))
 }
+
+// The dry run announces a post-end hook only when the real run would run it:
+// a missing file or a dangling symlink is no hook.
+func TestEndDryRunAnnouncesOnlyRunnablePostEnd(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, dir string)
+		want  bool
+	}{
+		{name: "executable", setup: func(t *testing.T, dir string) {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, string(hooks.PostEnd)), []byte("#!/bin/sh\n"), 0o755))
+		}, want: true},
+		{name: "missing", setup: func(*testing.T, string) {}},
+		{name: "dangling symlink", setup: func(t *testing.T, dir string) {
+			require.NoError(t, os.Symlink(filepath.Join(dir, "nowhere"), filepath.Join(dir, string(hooks.PostEnd))))
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clone := newClone(t)
+			cfgDir, base := setupConfig(t)
+			// pre-end hooks keep both directories in place for every case.
+			writeHook(t, cfgDir, "jaunt", hooks.PreEnd, "exit 0")
+			writeGlobalHook(t, cfgDir, hooks.PreEnd, "exit 0")
+			tt.setup(t, filepath.Join(cfgDir, "profiles", "jaunt"))
+			tt.setup(t, filepath.Join(cfgDir, "hooks"))
+			path := startWorkspace(t, clone, base, StartOptions{Profile: "jaunt"})
+			t.Chdir(path)
+
+			var stdout strings.Builder
+			require.NoError(t, RunWorkend(false, true, &stdout, &strings.Builder{}))
+
+			check := require.NotContains
+			if tt.want {
+				check = require.Contains
+			}
+			check(t, stdout.String(), "would run post-end hook (profile jaunt)")
+			check(t, stdout.String(), "would run post-end hook (global)")
+		})
+	}
+}
+
+// A post-end the real run would fail on is a warning in the dry run too.
+func TestEndDryRunWarnsOnNonExecutablePostEnd(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	writeHook(t, cfgDir, "jaunt", hooks.PreEnd, "exit 0")
+	require.NoError(t, os.WriteFile(filepath.Join(cfgDir, "profiles", "jaunt", string(hooks.PostEnd)), []byte("#!/bin/sh\n"), 0o644))
+	path := startWorkspace(t, clone, base, StartOptions{Profile: "jaunt"})
+	t.Chdir(path)
+
+	var stdout, stderr strings.Builder
+	require.NoError(t, RunWorkend(false, true, &stdout, &stderr))
+
+	require.NotContains(t, stdout.String(), "would run post-end hook")
+	require.Contains(t, stderr.String(), "warning:")
+	require.Contains(t, stderr.String(), "not an executable file")
+}
+
+// The worktree directory is gone but git still knows its branch: the profile
+// and global hooks run in the main repo with WORK_BRANCH set.
+func TestEndWorktreeDirGoneBranchKnownRunsHooksInRepo(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	logDir := hookLog(t)
+	for _, ev := range []hooks.Event{hooks.PreEnd, hooks.PostEnd} {
+		body := `; echo "[$WORK_BRANCH] $(pwd -P)" >> "$HOOK_LOG/where"`
+		writeHook(t, cfgDir, "jaunt", ev, logLine("jaunt", ev)+body)
+		writeGlobalHook(t, cfgDir, ev, logLine("global", ev)+body)
+	}
+	path := startWorkspace(t, clone, base, StartOptions{Profile: "jaunt"})
+	require.NoError(t, RunWork([]string{"T-2/y"}, StartOptions{}, &strings.Builder{}, &strings.Builder{}), "RunWork sibling")
+	t.Chdir(path)
+	t.Setenv("PWD", path)
+	require.NoError(t, os.RemoveAll(path))
+
+	require.NoError(t, RunWorkend(false, false, &strings.Builder{}, &strings.Builder{}))
+
+	require.Equal(t, []string{"jaunt pre-end", "global pre-end", "jaunt post-end", "global post-end"}, orderLog(t, logDir))
+	repo, err := filepath.EvalSymlinks(clone)
+	require.NoError(t, err)
+	line := "[" + testBranch + "] " + repo + "\n"
+	require.Equal(t, strings.Repeat(line, 4), readFile(t, filepath.Join(logDir, "where")))
+	ok, _ := gitx.BranchExists(clone, testBranch)
+	require.False(t, ok, "branch not deleted")
+}
+
+// A failing profile pre-end aborts end before the global pre-end runs.
+func TestEndProfilePreEndFailureSkipsGlobal(t *testing.T) {
+	clone := newClone(t)
+	cfgDir, base := setupConfig(t)
+	logDir := hookLog(t)
+	writeHook(t, cfgDir, "jaunt", hooks.PreEnd, logLine("jaunt", hooks.PreEnd)+"; exit 1")
+	writeGlobalHook(t, cfgDir, hooks.PreEnd, logLine("global", hooks.PreEnd))
+	writeGlobalHook(t, cfgDir, hooks.PostEnd, logLine("global", hooks.PostEnd))
+	path := startWorkspace(t, clone, base, StartOptions{Profile: "jaunt"})
+	t.Chdir(path)
+
+	err := RunWorkend(false, false, &strings.Builder{}, &strings.Builder{})
+
+	msg := requireCode(t, err, 1)
+	require.Contains(t, msg, "pre-end hook (profile jaunt) failed")
+	require.Equal(t, []string{"jaunt pre-end"}, orderLog(t, logDir))
+	require.DirExists(t, path, "worktree removed although the profile pre-end refused")
+	ok, _ := gitx.BranchExists(clone, testBranch)
+	require.True(t, ok, "branch deleted although the profile pre-end refused")
+}

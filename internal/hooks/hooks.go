@@ -203,6 +203,14 @@ func (p Profile) Output(ev Event, env Env, stderr io.Writer) (string, error) {
 	return stdout.String(), nil
 }
 
+// Has reports whether the hook for ev would run, by the same rule Run uses:
+// a missing file (or dangling symlink) is no hook, and one that isn't an
+// executable file is an error.
+func (p Profile) Has(ev Event) (bool, error) {
+	_, ok, err := p.lookup(ev)
+	return ok, err
+}
+
 func (p Profile) lookup(ev Event) (string, bool, error) {
 	path := filepath.Join(p.Dir, string(ev))
 	info, err := os.Stat(path)
