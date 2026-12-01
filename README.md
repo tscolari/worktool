@@ -192,49 +192,80 @@ unknown key is an error rather than something silently skipped. See
 
 ---
 
-## Profiles
+## Hooks
 
-A profile lets a workspace do more than branch + worktree + tmux, without teaching
-worktool what that "more" is. It's a directory of executables, one per event:
+Hooks let a workspace do more than branch + worktree + tmux, without teaching worktool
+what that "more" is. A hook is an executable named after the event it handles, and
+worktool runs it at that point in the workspace's life. There are two places they come
+from:
+
+- **[Global hooks](#global-hooks)** in `~/.config/work/hooks/` run for every workspace.
+  This is where something that must always happen goes, like archiving a workspace's
+  notes before `end` deletes it.
+- **[Profiles](#profiles)** in `~/.config/work/profiles/<name>/` run only for the
+  workspaces you start with `--profile <name>`, for example a profile that runs the
+  workspace's agent on a remote machine.
 
 ```
-~/.config/work/profiles/<name>/
-  post-start
-  pre-attach
-  session-command
-  list
-  pre-end
-  post-end
+~/.config/work/
+  config
+  hooks/                 # every workspace
+    post-start
+    pre-attach
+    pre-end
+    post-end
+  profiles/<name>/       # workspaces started with --profile <name>
+    post-start
+    pre-attach
+    session-command
+    list
+    pre-end
+    post-end
 ```
 
-The directory sits next to the config file, so `WORK_CONFIG` moves it too. Names match
-`^[a-z0-9][a-z0-9-]*$`. Every hook is optional, but a hook file that isn't executable is an
-error, not something quietly skipped.
+Both directories sit next to the config file, so `WORK_CONFIG` moves them too. Every
+hook is optional, but a hook file that isn't executable is an error, not something
+quietly skipped. A workspace with no profile and no `hooks/` directory behaves exactly as
+worktool always did.
 
-You opt in per workspace with `work start --profile <name>`. worktool records the name in
-the main repo's config as `branch.<branch>.workProfile`; workspaces without it run no
-profile hooks (only [global hooks](#global-hooks), if you have any).
+### Events
 
-| hook | runs | contract |
-|---|---|---|
-| `post-start` | in `start`, after the worktree exists, before tmux | A non-zero exit rolls the worktree and branch back. Cleaning up what the hook itself created is up to the hook. |
-| `pre-attach` | on every `attach`, before tmux is touched | A non-zero exit aborts `attach`. |
-| `session-command` | when `start` or `attach` creates a tmux session | The first line of stdout becomes the session's command; empty means your default shell. Not run when `attach` finds a live session. |
-| `list` | once per profile in `work list` | Gets every workspace of the profile in `WORK_NAMES`, prints `name<TAB>annotation` lines, appended as a last column. A failure is a warning. |
-| `pre-end` | in `end`, after worktool's checks, before anything is deleted | A non-zero exit aborts `end`, even with `--force`. Under `--dry-run` it runs and must not change anything. |
-| `post-end` | in `end`, after the worktree and branch are gone, before the tmux session is killed | For teardown. A failure is a warning. |
+| hook | runs | contract | global |
+|---|---|---|---|
+| `post-start` | in `start`, after the worktree exists, before tmux | A non-zero exit rolls the worktree and branch back. Cleaning up what the hook itself created is up to the hook. | yes |
+| `pre-attach` | on every `attach`, before tmux is touched | A non-zero exit aborts `attach`. | yes |
+| `session-command` | when `start` or `attach` creates a tmux session | The first line of stdout becomes the session's command; empty means your default shell. Not run when `attach` finds a live session. | no |
+| `list` | once per profile in `work list` | Gets every workspace of the profile in `WORK_NAMES`, prints `name<TAB>annotation` lines, appended as a last column. A failure is a warning. | no |
+| `pre-end` | in `end`, after worktool's checks, before anything is deleted | A non-zero exit aborts `end`, even with `--force`. Under `--dry-run` it runs and must not change anything. | yes |
+| `post-end` | in `end`, after the worktree and branch are gone, before the tmux session is killed | For teardown. A failure is a warning. | yes |
+
+When a workspace has both, the global hook wraps the profile's. On the way in
+(`post-start`, `pre-attach`) the global one runs first. On the way out (`pre-end`,
+`post-end`) it runs last, so a global `pre-end` sees what the profile's `pre-end` left
+and runs before any `post-end` tears things down. Each hook keeps its event's contract on
+its own:
+
+- `post-start`: a failure rolls the workspace back, and the profile's `post-start`
+  doesn't run after a failed global one;
+- `pre-attach` and `pre-end`: the first failure stops the command, and the next hook
+  doesn't run;
+- `post-end`: a failure is a warning, and the other `post-end` still runs.
 
 Leaving a workspace can mean a detach (the session stays and the next `attach` just
 switches to it) or an exit (the session ends and the next `attach` creates a new one).
 `session-command` only sees the second, so anything that has to happen on every return
 belongs in `pre-attach`.
 
+### Environment
+
 Hooks inherit your environment, your terminal (except `session-command` and `list`,
-whose stdout is read), and these variables:
+whose stdout is read), and these variables. `WORK_NAME`, `WORK_BRANCH`, `WORK_PATH` and
+`WORK_REPO` are left out when they would be empty, so a `set -u` script should read them
+with a default (`${WORK_BRANCH:-}`). The others are always set, possibly empty.
 
 | variable | value |
 |---|---|
-| `WORK_PROFILE` | the profile name; for a [global hook](#global-hooks), the workspace's profile or empty |
+| `WORK_PROFILE` | the profile name; for a global hook, the workspace's profile, or empty when it has none or when `end` can't tell |
 | `WORK_NAME` | workspace name, e.g. `TKT-1234-creating-api-mocks` |
 | `WORK_BRANCH` | the full branch name |
 | `WORK_PATH` | the worktree path |
@@ -248,43 +279,26 @@ A hook runs inside the worktree, or in the main repository once the worktree is 
 
 ### Global hooks
 
-Hooks in `~/.config/work/hooks/` run for every workspace, whether it has a profile or
-not. It's the same kind of directory as a profile, next to `profiles/`, so `WORK_CONFIG`
-moves it too. Every hook is optional and a file that isn't executable is an error:
+Put an executable in `~/.config/work/hooks/` and it runs for every workspace, with or
+without a profile. Nothing is recorded per workspace and there's no flag to pass: adding
+or removing the file is the whole setup.
 
-```
-~/.config/work/hooks/
-  post-start
-  pre-attach
-  pre-end
-  post-end
-```
+Only `post-start`, `pre-attach`, `pre-end` and `post-end` can be global. Two hooks can't
+both pick the session's command or own the list column, so `session-command` and `list`
+stay profile-only. A `session-command` or `list` file in `hooks/` makes `start`,
+`attach` and `end` fail, so a misplaced hook isn't quietly ignored.
 
-`session-command` and `list` are profile-only: two hooks can't both pick the session's
-command or own the list column. A `session-command` or `list` file in `hooks/` is an
-error, so a misplaced hook isn't quietly ignored.
+A global `pre-end` also runs on `end`'s recovery path, when the worktree directory is
+already gone. If the branch can still be found it gets the usual variables. If it can't,
+`WORK_BRANCH` is unset and `WORK_PROFILE` is empty. With profiles configured, that
+unknown-branch `end` still refuses without `--force`, since a profile's hooks can't run.
+Write a global `pre-end` with that path in mind:
 
-Global hooks wrap the profile's. On the way in (`post-start`, `pre-attach`) the global
-hook runs first; on the way out (`pre-end`, `post-end`) it runs last, so a global
-`pre-end` sees what the profile's `pre-end` left and runs before any `post-end` tears
-things down. Each hook keeps its event's contract on its own:
-
-- `post-start`: a failure rolls the workspace back, and the profile's `post-start`
-  doesn't run after a failed global one;
-- `pre-attach`: a failure aborts `attach`;
-- `pre-end`: a failure aborts `end`, even with `--force`, and it runs under `--dry-run`;
-- `post-end`: a failure is a warning, and the other `post-end` still runs.
-
-They get the same variables. `WORK_PROFILE` is the workspace's profile, or empty when it
-has none or when `end` can't tell (the branch is unknown and you passed `--force`). When
-`end` can't find the branch because the worktree is already gone, they still run, with
-`WORK_BRANCH` empty. If profiles exist, that unknown-branch `end` still refuses without
-`--force`, since a profile's hooks can't run.
-
-So a global `pre-end` must tolerate a missing `WORK_PATH` and an empty `WORK_BRANCH`: it
-runs on that recovery path too, and a failure there blocks `end` even with `--force`.
-Make `pre-end` hooks idempotent as well. When a later `pre-end` fails, `end` stops, and a
-retry runs the earlier ones again.
+- `WORK_PATH` is always set, but the directory may no longer exist;
+- `WORK_BRANCH` may be unset;
+- a failure blocks `end` even with `--force`, so a hook that can't cope leaves the
+  workspace stuck until you fix or remove the hook;
+- make it idempotent. It runs again when you retry an `end` that failed after it.
 
 For example, a global `pre-end` that archives the workspace's notes before anything is
 deleted. If the copy fails, the non-zero exit keeps the workspace:
@@ -292,10 +306,21 @@ deleted. If the copy fails, the non-zero exit keeps the workspace:
 ```sh
 #!/bin/sh
 # ~/.config/work/hooks/pre-end
-[ -n "$WORK_DRY_RUN" ] && exit 0
+[ -n "${WORK_DRY_RUN:-}" ] && exit 0
 [ -d "$WORK_PATH/.notes" ] || exit 0
 mkdir -p "$HOME/archive/$WORK_NAME" && cp -R "$WORK_PATH/.notes" "$HOME/archive/$WORK_NAME/"
 ```
+
+### Profiles
+
+A profile is a named set of hooks for the workspaces that ask for it. Its name matches
+`^[a-z0-9][a-z0-9-]*$`, and it can use all six events.
+
+You opt in per workspace with `work start --profile <name>`. worktool records the name in
+the main repo's config as `branch.<branch>.workProfile`, so `attach`, `list` and `end`
+find it again without the flag. A workspace without it runs no profile hooks, only the
+global ones if you have any. A recorded profile whose directory is gone is an error, not
+something skipped: carrying on without its hooks could skip whatever they guard.
 
 ---
 
